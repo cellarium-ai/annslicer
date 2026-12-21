@@ -5,15 +5,21 @@ Core logic for annslicer: out-of-core merging of sharded .h5ad / .zarr files.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
+from concurrent.futures import Executor, ThreadPoolExecutor
+from typing import Any
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 
+from annslicer._appender import _Appender
 from annslicer._common import _DROPPED_MESSAGE, _dropped_groups, read_elem
+from annslicer._gzip_read import range_reader
 from annslicer._obs import merge_obs
+from annslicer._resources import _resolve_threads
 from annslicer._store import (
     _is_sparse_group,
     _require_zarr,
@@ -196,6 +202,12 @@ def _compute_merged_var(
     return merged_var, col_remaps, False
 
 
+def _read_all(ds: Any, pool: Executor | None) -> np.ndarray:
+    """Read the whole of a dataset, decompressing gzip chunks on *pool* when possible."""
+    with range_reader(ds, pool) as read:
+        return read(0, len(ds))
+
+
 def _write_remapped_sparse(
     out_store: object,
     in_store: object,
@@ -206,13 +218,17 @@ def _write_remapped_sparse(
     current_nnz: int,
     current_cell: int,
     num_cells: int,
+    data_out: _Appender,
+    indices_out: _Appender,
+    pool: Executor | None = None,
 ) -> int:
     """Stream one shard's sparse CSR data with optional column remapping.
 
-    Returns the updated ``current_nnz`` pointer.
+    ``data`` and ``indices`` are appended to *data_out* / *indices_out*; ``indptr`` is written
+    to ``out_store[path]`` at *current_cell*.  Returns the updated ``current_nnz`` pointer.
     """
-    old_data = in_store[path]["data"][:]  # type: ignore[index]
-    old_indices = in_store[path]["indices"][:]  # type: ignore[index]
+    old_data = _read_all(in_store[path]["data"], pool)  # type: ignore[index]
+    old_indices = _read_all(in_store[path]["indices"], pool)  # type: ignore[index]
     # Cast to int64 immediately: on-disk indptr is int32 in h5ad files written by older
     # versions of anndata.  Adding a large current_nnz offset in int32 arithmetic silently
     # overflows once total nnz exceeds ~2.1 B, producing negative indptr values and a
@@ -222,8 +238,8 @@ def _write_remapped_sparse(
 
     if is_identity:
         shard_nnz = len(old_data)
-        out_store[path]["data"][current_nnz : current_nnz + shard_nnz] = old_data  # type: ignore[index]
-        out_store[path]["indices"][current_nnz : current_nnz + shard_nnz] = old_indices  # type: ignore[index]
+        data_out.append(old_data)
+        indices_out.append(old_indices)
         shifted_indptr = old_indptr + current_nnz
         out_store[path]["indptr"][current_cell : current_cell + num_cells] = shifted_indptr[:-1]  # type: ignore[index]
         return current_nnz + shard_nnz
@@ -243,8 +259,8 @@ def _write_remapped_sparse(
             new_indices, old_data = _sort_indices_within_rows(
                 new_indices, old_data, np.diff(old_indptr)
             )
-        out_store[path]["data"][current_nnz : current_nnz + shard_nnz] = old_data  # type: ignore[index]
-        out_store[path]["indices"][current_nnz : current_nnz + shard_nnz] = new_indices  # type: ignore[index]
+        data_out.append(old_data)
+        indices_out.append(new_indices)
         shifted_indptr = old_indptr + current_nnz
         out_store[path]["indptr"][current_cell : current_cell + num_cells] = shifted_indptr[:-1]  # type: ignore[index]
         return current_nnz + shard_nnz
@@ -270,8 +286,8 @@ def _write_remapped_sparse(
             surviving_indices, surviving_data, new_row_nnz
         )
 
-    out_store[path]["data"][current_nnz : current_nnz + shard_surviving] = surviving_data  # type: ignore[index]
-    out_store[path]["indices"][current_nnz : current_nnz + shard_surviving] = surviving_indices  # type: ignore[index]
+    data_out.append(surviving_data)
+    indices_out.append(surviving_indices)
     out_store[path]["indptr"][current_cell : current_cell + num_cells] = (  # type: ignore[index]
         new_local_indptr[:-1] + current_nnz
     )
@@ -336,6 +352,8 @@ def merge_out_of_core(
     output_file: str,
     join: str = "outer",
     validate: bool = False,
+    compression: str | None = None,
+    n_jobs: int | None = None,
 ) -> None:
     """
     Merge multiple sharded .h5ad or .zarr files into a single large file
@@ -362,10 +380,39 @@ def merge_out_of_core(
         raising :class:`RuntimeError` if corruption is detected.  The check
         reads only the compact ``indptr`` arrays so the overhead is negligible
         even for large files.  Defaults to ``False``.
+    compression:
+        HDF5 compression filter for .h5ad output (e.g. ``"gzip"``, ``"lzf"``); ``None`` (the
+        default) writes uncompressed.  Not accepted for .zarr output, which zarr compresses
+        with its default codec.
+    n_jobs:
+        Threads that decompress gzip shards and compress gzip output (default: one per
+        available CPU; ``1`` for a single thread).  Other filters run on one thread.
     """
     if join not in ("inner", "outer"):
         raise ValueError(f"join must be 'inner' or 'outer', got {join!r}")
+    if compression is not None and output_file.endswith(".zarr"):
+        raise ValueError(
+            f"compression={compression!r} applies to .h5ad output only; .zarr output is "
+            f"compressed with zarr's default codec."
+        )
+    n_jobs = _resolve_threads(n_jobs)
+    with contextlib.ExitStack() as stack:
+        pool = stack.enter_context(ThreadPoolExecutor(n_jobs)) if n_jobs > 1 else None
+        _merge(input_files, output_file, join, validate, compression, pool)
 
+
+def _merge(
+    input_files: list[str],
+    output_file: str,
+    join: str,
+    validate: bool,
+    compression: str | None,
+    pool: Executor | None,
+) -> None:
+    """
+    Body of :func:`merge_out_of_core`.  *pool* (if any) decompresses gzip shards and, for
+    gzip output, compresses the output chunks.
+    """
     is_zarr = output_file.endswith(".zarr")
     format_name = "Zarr" if is_zarr else "H5AD"
 
@@ -444,7 +491,9 @@ def merge_out_of_core(
     if is_zarr:
         skeleton.write_zarr(output_file, convert_strings_to_categoricals=False)
     else:
-        skeleton.write_h5ad(output_file, convert_strings_to_categoricals=False)
+        skeleton.write_h5ad(
+            output_file, compression=compression, convert_strings_to_categoricals=False
+        )
 
     logger.info("Skeleton saved to %s. Total cells: %d", output_file, total_cells)
 
@@ -467,9 +516,14 @@ def merge_out_of_core(
                     x_is_sparse = _is_sparse_group(store, "X")
                     if not x_is_sparse:
                         x_dtype = store["X"].dtype  # type: ignore[union-attr]
+                elif _is_sparse_group(store, "X") != x_is_sparse:
+                    raise ValueError(
+                        f"X is sparse in some shards and dense in others (e.g. '{f}'); "
+                        f"merge needs the same format in every shard."
+                    )
                 if x_is_sparse:
                     if join == "inner" and not is_identity:
-                        old_idx = store["X"]["indices"][:]
+                        old_idx = _read_all(store["X"]["indices"], pool)
                         shard_nnz = int((col_remaps[i][old_idx] >= 0).sum())
                     else:
                         shard_nnz = int(store["X"]["data"].shape[0])
@@ -483,7 +537,7 @@ def merge_out_of_core(
                     and _is_sparse_group(store, lpath)
                 ):
                     if join == "inner" and not is_identity:
-                        old_idx = store[lpath]["indices"][:]
+                        old_idx = _read_all(store[lpath]["indices"], pool)
                         lnnz = int((col_remaps[i][old_idx] >= 0).sum())
                     else:
                         lnnz = int(store[lpath]["data"].shape[0])
@@ -504,8 +558,8 @@ def merge_out_of_core(
 
     out_store = open_store(output_file, "a" if is_zarr else "r+")
 
-    def allocate_sparse(group_name: str, total_nnz: int) -> None:
-        """Pre-allocate a CSR sparse group in the output store."""
+    def allocate_sparse(group_name: str, total_nnz: int) -> tuple[_Appender, _Appender]:
+        """Pre-allocate a CSR sparse group; return appenders for its data and indices."""
         # Remove any placeholder the AnnData skeleton may have written.
         if group_name in out_store:
             del out_store[group_name]
@@ -515,30 +569,61 @@ def merge_out_of_core(
         grp.attrs["encoding-version"] = "0.1.0"
         grp.attrs["shape"] = [int(total_cells), int(num_genes)]
 
-        chunk_size = (min(total_nnz, 1_000_000),)
-        _store_create_array(grp, "data", shape=(total_nnz,), chunks=chunk_size, dtype=np.float32)
-        _store_create_array(grp, "indices", shape=(total_nnz,), chunks=chunk_size, dtype=np.int32)
         indptr_chunk = (min(total_cells + 1, 100_000),)
-        _store_create_array(
-            grp, "indptr", shape=(total_cells + 1,), chunks=indptr_chunk, dtype=np.int64
+        if is_zarr:
+            chunk_size = (min(total_nnz, 1_000_000),)
+            data = _store_create_array(
+                grp, "data", shape=(total_nnz,), chunks=chunk_size, dtype=np.float32
+            )
+            indices = _store_create_array(
+                grp, "indices", shape=(total_nnz,), chunks=chunk_size, dtype=np.int32
+            )
+            _store_create_array(
+                grp, "indptr", shape=(total_cells + 1,), chunks=indptr_chunk, dtype=np.int64
+            )
+            return _Appender(data), _Appender(indices)
+        grp.create_dataset(
+            "indptr",
+            shape=(total_cells + 1,),
+            chunks=indptr_chunk,
+            dtype=np.int64,
+            compression=compression,
+        )
+        return (
+            _Appender.create(grp, "data", (total_nnz,), np.float32, compression, pool),
+            _Appender.create(grp, "indices", (total_nnz,), np.int32, compression, pool),
         )
 
+    # Appenders for the data and indices of each sparse matrix, and for a dense X.
+    sparse_out: dict[str, tuple[_Appender, _Appender]] = {}
+    dense_out: _Appender | None = None
     if "X" in matrix_nnz:
-        allocate_sparse("X", matrix_nnz["X"])
+        sparse_out["X"] = allocate_sparse("X", matrix_nnz["X"])
     elif x_is_sparse is False:
-        # Dense X: allocate a plain 2-D dataset and stream row chunks.
+        # Dense X: allocate a plain 2-D dataset and append each shard's rows.
         if "X" in out_store:
             del out_store["X"]
-        chunk_rows = min(total_cells, 1_000)
-        ds = _store_create_array(
-            out_store,
-            "X",
-            shape=(total_cells, num_genes),
-            chunks=(chunk_rows, num_genes),
-            dtype=x_dtype,
-        )
-        ds.attrs["encoding-type"] = "array"
-        ds.attrs["encoding-version"] = "0.2.0"
+        if is_zarr:
+            dense_out = _Appender(
+                _store_create_array(
+                    out_store,
+                    "X",
+                    shape=(total_cells, num_genes),
+                    chunks=(min(total_cells, 1_000), num_genes),
+                    dtype=x_dtype,
+                )
+            )
+        else:
+            dense_out = _Appender.create(
+                out_store,
+                "X",
+                (total_cells, num_genes),
+                x_dtype,
+                compression,
+                pool,
+            )
+        dense_out.ds.attrs["encoding-type"] = "array"
+        dense_out.ds.attrs["encoding-version"] = "0.2.0"
 
     if layer_nnz:
         layers_grp = out_store.require_group("layers")
@@ -546,7 +631,7 @@ def merge_out_of_core(
             layers_grp.attrs["encoding-type"] = "dict"
             layers_grp.attrs["encoding-version"] = "0.1.0"
         for layer, nnz in layer_nnz.items():
-            allocate_sparse(f"layers/{layer}", nnz)
+            sparse_out[f"layers/{layer}"] = allocate_sparse(f"layers/{layer}", nnz)
 
     if obsm_shapes:
         grp_obsm = out_store.require_group("obsm")
@@ -556,14 +641,19 @@ def merge_out_of_core(
         for key, dim in obsm_shapes.items():
             if key in grp_obsm:
                 del grp_obsm[key]
-            obsm_chunk_rows = min(total_cells, 10_000)
-            _store_create_array(
-                grp_obsm,
-                key,
-                shape=(total_cells, dim),
-                chunks=(obsm_chunk_rows, dim),
-                dtype=np.float32,
-            )
+            obsm_chunks = (min(total_cells, 10_000), dim)
+            if is_zarr:
+                _store_create_array(
+                    grp_obsm, key, shape=(total_cells, dim), chunks=obsm_chunks, dtype=np.float32
+                )
+            else:
+                grp_obsm.create_dataset(
+                    key,
+                    shape=(total_cells, dim),
+                    chunks=obsm_chunks,
+                    dtype=np.float32,
+                    compression=compression,
+                )
 
     # Streaming loop
     current_cell: int = 0
@@ -583,44 +673,41 @@ def merge_out_of_core(
 
         in_store = open_store(f, "r")
         try:
-            # Stream X
-            if "X" in matrix_nnz and "X" in in_store and _is_sparse_group(in_store, "X"):
-                current_nnz_X = _write_remapped_sparse(
-                    out_store,
-                    in_store,
-                    "X",
-                    remap,
-                    is_identity,
-                    join,
-                    current_nnz_X,
-                    current_cell,
-                    num_cells_in_shard,
-                )
-            elif x_is_sparse is False and "X" in in_store:
-                shard_X = in_store["X"][:]
-                if is_identity:
-                    out_store["X"][current_cell : current_cell + num_cells_in_shard, :] = shard_X
-                else:
-                    if join == "inner":
+            # Stream X (Phase 2 checked that every shard with an X has the same format).
+            if "X" in sparse_out:
+                if "X" in in_store:
+                    current_nnz_X = _write_remapped_sparse(
+                        out_store,
+                        in_store,
+                        "X",
+                        remap,
+                        is_identity,
+                        join,
+                        current_nnz_X,
+                        current_cell,
+                        num_cells_in_shard,
+                        *sparse_out["X"],
+                        pool,
+                    )
+                else:  # a shard without X contributes empty rows
+                    out_store["X"]["indptr"][current_cell : current_cell + num_cells_in_shard] = (
+                        current_nnz_X
+                    )
+            elif dense_out is not None:
+                if "X" in in_store:
+                    shard_X = _read_all(in_store["X"], pool)
+                    if not is_identity:
+                        # Place the shard's genes in the merged gene order; genes it lacks
+                        # (outer join) stay zero, and genes outside an inner join are dropped.
                         valid = remap >= 0
-                        selection = remap[valid]
-                        block = shard_X[:, valid]
-                    else:
-                        selection = remap
-                        block = shard_X
-
-                    # h5py requires a strictly increasing fancy-index selection.
-                    # `selection` follows the shard's own gene order, which is
-                    # rarely sorted, so order the columns and permute the data
-                    # block to match before writing.
-                    if not _is_increasing(selection):
-                        order = np.argsort(selection, kind="stable")
-                        selection = selection[order]
-                        block = block[:, order]
-
-                    out_store["X"][  # type: ignore[index]
-                        current_cell : current_cell + num_cells_in_shard, selection
-                    ] = block
+                        full = np.zeros((num_cells_in_shard, num_genes), dtype=dense_out.dtype)
+                        full[:, remap[valid]] = shard_X[:, valid]
+                        shard_X = full
+                    dense_out.append(shard_X)
+                else:
+                    dense_out.append(
+                        np.zeros((num_cells_in_shard, num_genes), dtype=dense_out.dtype)
+                    )
 
             # Stream layers
             for layer in layer_nnz:
@@ -640,6 +727,8 @@ def merge_out_of_core(
                         current_nnz_layers[layer],
                         current_cell,
                         num_cells_in_shard,
+                        *sparse_out[lpath],
+                        pool,
                     )
 
             # Stream obsm
@@ -655,6 +744,13 @@ def merge_out_of_core(
                 in_store.close()
 
         current_cell += num_cells_in_shard
+
+    # Write carried rows and check that every matrix received exactly its expected length.
+    for data_out, indices_out in sparse_out.values():
+        data_out.close()
+        indices_out.close()
+    if dense_out is not None:
+        dense_out.close()
 
     # Cap off indptr arrays at total_cells position (sparse matrices only)
     if "X" in matrix_nnz:
@@ -716,6 +812,26 @@ def register_subcommand(subparsers: argparse._SubParsersAction[argparse.Argument
         default="outer",
         help="How to join var (gene) axes when files differ (default: outer).",
     )
+    p.add_argument(
+        "--compression",
+        default=None,
+        metavar="FILTER",
+        help=(
+            'HDF5 compression filter for .h5ad output (e.g. "gzip", "lzf"). Default: no '
+            "compression. Not accepted for .zarr output, which zarr compresses by default."
+        ),
+    )
+    p.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Threads for decompressing gzip shards and compressing gzip output (default: one "
+            "per available CPU). Other compression filters run on one thread."
+        ),
+    )
     p.set_defaults(func=_run)
 
 
@@ -730,4 +846,10 @@ def _run(args: argparse.Namespace) -> None:
         if not matches:
             sys.exit(f"error: no files matched pattern: {pattern!r}")
         expanded.extend(matches)
-    merge_out_of_core(expanded, args.output_file, join=args.join)
+    merge_out_of_core(
+        expanded,
+        args.output_file,
+        join=args.join,
+        compression=getattr(args, "compression", None),
+        n_jobs=getattr(args, "jobs", None),
+    )

@@ -87,6 +87,15 @@ def _resolve_resources(
     return n_jobs, limit
 
 
+def _resolve_threads(n_jobs: int | None) -> int:
+    """Threads to use for in-process work: *n_jobs*, or one per available CPU when None."""
+    if n_jobs is None:
+        return _available_cpus()
+    if n_jobs < 1:
+        raise ValueError(f"n_jobs must be at least 1, got {n_jobs}.")
+    return n_jobs
+
+
 def _release_workers() -> None:
     """Shut down joblib's idle worker processes so they don't hold on to memory."""
     try:

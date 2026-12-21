@@ -305,3 +305,58 @@ def test_filter_then_slice_same_csv_file(synthetic_h5ad, synthetic_csv_categoric
     )
     shard_files = list(tmp_path.glob("shard_*.h5ad"))
     assert len(shard_files) == 3
+
+
+# ---------------------------------------------------------------------------
+# Threads (--jobs)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_jobs", [1, 3])
+def test_filter_values_with_jobs(synthetic_sparse_h5ad, tmp_path, n_jobs):
+    """Threaded gzip output holds the same values as anndata's in-memory subsetting."""
+    import numpy as np
+
+    adata = ad.read_h5ad(synthetic_sparse_h5ad)
+    keep = np.arange(N_CELLS) % 4 != 1
+    adata.obs["keep"] = keep
+    src = str(tmp_path / "with_keep.h5ad")
+    adata.write_h5ad(src)
+
+    out = str(tmp_path / "out.h5ad")
+    filter_h5ad(src, out, obs_column="keep", compression="gzip", n_jobs=n_jobs)
+    result, expected = ad.read_h5ad(out), adata[keep]
+    assert list(result.obs_names) == list(expected.obs_names)
+    np.testing.assert_array_equal(result.X.toarray(), expected.X.toarray())
+    for name in ("counts", "dense"):
+        got, want = result.layers[name], expected.layers[name]
+        got = got.toarray() if hasattr(got, "toarray") else got
+        want = want.toarray() if hasattr(want, "toarray") else want
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize(
+    "argv,expected_jobs",
+    [
+        (["filter", "IN", "OUT", "--obs-column", "keep"], None),
+        (["filter", "IN", "OUT", "--obs-column", "keep", "--jobs", "4"], 4),
+        (["slice", "IN", "OUT", "--obs-column", "cell_type", "-j", "2"], 2),
+    ],
+)
+def test_cli_jobs_passed_through(monkeypatch, argv, expected_jobs):
+    """--jobs reaches filter_h5ad and shard_by_obs_column as n_jobs."""
+    import argparse
+
+    from annslicer import filter as filter_mod
+    from annslicer import slice as slice_mod
+
+    seen = {}
+    monkeypatch.setattr(filter_mod, "filter_h5ad", lambda *a, **kw: seen.update(kw))
+    monkeypatch.setattr(slice_mod, "shard_by_obs_column", lambda *a, **kw: seen.update(kw))
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    filter_mod.register_subcommand(subparsers)
+    slice_mod.register_subcommand(subparsers)
+    args = parser.parse_args(argv)
+    args.func(args)
+    assert seen["n_jobs"] == expected_jobs

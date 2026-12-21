@@ -18,11 +18,11 @@ from annslicer._common import (
     _ensure_parent_dir,
     _merge_csv_into_obs,
     _open_lazy,
-    _write_shard_from_indices,
 )
 from annslicer._contiguous import contiguous_shards
 from annslicer._parallel import _fmt_duration
 from annslicer._shuffle import shuffled_shards
+from annslicer._stream import write_rows_streaming
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +183,7 @@ def shard_by_obs_column(
     join_column: str | None = None,
     always_include: list[str] | None = None,
     compression: str | None = None,
+    n_jobs: int | None = None,
 ) -> None:
     """
     Shard a large .h5ad or .zarr file by grouping cells according to a
@@ -216,6 +217,10 @@ def shard_by_obs_column(
         produce a dedicated output file of their own.
     compression:
         HDF5 compression filter for output files (e.g. ``"gzip"``).
+    n_jobs:
+        Threads that decompress gzip input and compress gzip output (default: one per
+        available CPU; ``1`` for a single thread).  Shards are written one after another,
+        each in bounded memory.
     """
     _ensure_parent_dir(output_prefix)
 
@@ -230,6 +235,7 @@ def shard_by_obs_column(
             join_column,
             always_include,
             compression,
+            n_jobs,
         )
     finally:
         data.close()
@@ -243,6 +249,7 @@ def _shard_by_obs_column_store(
     join_column: str | None,
     always_include: list[str] | None,
     compression: str | None,
+    n_jobs: int | None = None,
 ) -> None:
     """Core logic for :func:`shard_by_obs_column` operating on an open :class:`LazyData`."""
     # --- Merge auxiliary CSV into obs if provided ---
@@ -311,7 +318,7 @@ def _shard_by_obs_column_store(
             len(cat_idx),
             len(always_idx),
         )
-        _write_shard_from_indices(data, indices, out_filename, compression)
+        write_rows_streaming(data, indices, out_filename, compression, n_jobs)
         shards_written += 1
 
     logger.info(
@@ -367,7 +374,8 @@ def register_subcommand(subparsers: argparse._SubParsersAction[argparse.Argument
         metavar="N",
         help=(
             "Worker processes (default: one per available CPU, fewer for small inputs; "
-            "further limited by --memory-limit)."
+            "further limited by --memory-limit). With --obs-column: threads for gzip "
+            "decompression and compression (default: one per available CPU)."
         ),
     )
     p.add_argument(
@@ -448,6 +456,7 @@ def _run(args: argparse.Namespace) -> None:
             join_column=args.join_column,
             always_include=args.always_include,
             compression=args.compression,
+            n_jobs=args.jobs,
         )
     else:
         shard_h5ad(

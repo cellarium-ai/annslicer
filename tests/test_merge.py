@@ -709,10 +709,10 @@ class _WriteCaptureSink:
         self.last_written = np.asarray(value, dtype=np.int64).copy()
 
 
-class _NoOpSink:
-    """Accepts writes and discards them — avoids allocating giant arrays in tests."""
+class _NoOpAppender:
+    """Stands in for an _Appender: accepts appended arrays and discards them."""
 
-    def __setitem__(self, key: object, value: object) -> None:
+    def append(self, arr: np.ndarray) -> None:
         pass
 
 
@@ -720,8 +720,6 @@ class _MockOutSparseGroup:
     """Mimics the nested dict-like access pattern of a CSR group in the output store."""
 
     def __init__(self) -> None:
-        self.data = _NoOpSink()
-        self.indices = _NoOpSink()
         self.indptr = _WriteCaptureSink()
 
     def __getitem__(self, key: str) -> object:
@@ -809,6 +807,8 @@ def test_write_remapped_sparse_no_indptr_overflow() -> None:
         current_nnz=current_nnz,
         current_cell=0,
         num_cells=2,
+        data_out=_NoOpAppender(),
+        indices_out=_NoOpAppender(),
     )
 
     written = out_grp.indptr.last_written

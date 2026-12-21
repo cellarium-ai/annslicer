@@ -40,7 +40,7 @@ annslicer merge output.h5ad shard_*.h5ad
 - **Categorical sharding** (`--obs-column`) — one shard per category value, named by category
 - **Always-include cells** — append control cells (e.g. non-targeting controls) to every shard
 - **Auxiliary CSV metadata** — provide extra `obs` columns from a CSV file without modifying the source
-- **Cell filtering** — keep only cells matching a boolean obs column, out-of-core
+- **Cell filtering** — keep only cells matching a boolean obs column, out-of-core, in bounded memory however many cells are kept, with multi-threaded gzip compression (`--jobs`)
 - Simple CLI and Python API
 
 ## Installation
@@ -143,6 +143,7 @@ annslicer slice input.h5ad output_prefix --obs-column cell_type
 | `--join-column COLUMN` | Column in the CSV to use as the cell-barcode key (default: first column) |
 | `--always-include VALUE [VALUE ...]` | Category values to copy into **every** shard (e.g. non-targeting controls); no dedicated file is written for these categories |
 | `--compression FILTER` | HDF5 compression filter; default: no compression |
+| `--jobs N`, `-j N` | Threads for reading gzip input and compressing gzip output (default: one per available CPU) |
 
 The `--obs-column` column must be a pandas `Categorical`. If the column comes from `--csv-file`, it is coerced to categorical automatically.
 
@@ -182,6 +183,7 @@ annslicer filter input.h5ad filtered.h5ad --obs-column keep
 | `--csv-file PATH` | Optional CSV file with extra per-cell metadata |
 | `--join-column COLUMN` | Column in the CSV to use as the cell-barcode key (default: first column) |
 | `--compression FILTER` | HDF5 compression filter; default: no compression |
+| `--jobs N`, `-j N` | Threads for reading gzip input and compressing gzip output (default: one per available CPU; `1` for a single thread). Other filters, such as `lzf`, run on one thread |
 
 The filter column is interpreted leniently: `bool` dtype is used directly; numeric columns treat non-zero as `True`; string columns accept `"true"`/`"false"`/`"1"`/`"0"` (case-insensitive).
 
@@ -222,10 +224,18 @@ annslicer merge output.h5ad "shards/atlas_shard_*.h5ad"
 | `output_file` | Path for the merged output file (`.h5ad` or `.zarr`) |
 | `input_files` | One or more shard paths or glob patterns, in order |
 | `--join {inner,outer}` | How to join var (gene) axes when files differ (default: `outer`) |
+| `--compression FILTER` | HDF5 compression filter for `.h5ad` output (e.g. `gzip`, `lzf`); default: no compression. Not accepted for `.zarr` output, which zarr compresses with its default codec |
+| `--jobs N`, `-j N` | Threads for reading gzip shards and compressing gzip output (default: one per available CPU; `1` for a single thread) |
 
 When shards have **different gene sets**, `--join outer` (default) takes the union of all genes and fills missing entries with zeros; `--join inner` keeps only genes present in every shard. Layers absent from any shard are always dropped.
 
-Shards' `X` and `layers` must be stored as CSR (or dense); CSC input is rejected up front with an error naming the offending shards, before any output is written. The output file must not also be one of the inputs (watch for globs like `*.h5ad` that match a previous output).
+**Example — gzip-compressed output:**
+
+```bash
+annslicer merge output.h5ad "shards/atlas_shard_*.h5ad" --compression gzip
+```
+
+Shards' `X` and `layers` must be stored as CSR (or dense), and `X` must be stored the same way in every shard; CSC input is rejected up front with an error naming the offending shards, before any output is written. The output file must not also be one of the inputs (watch for globs like `*.h5ad` that match a previous output).
 
 Shards do not need matching `obs` categories. A column that is categorical in any shard comes out categorical, with the **union of all shards' categories** in order of first appearance (plain strings from other shards are added as categories, and shards without the column get missing values). If the shards disagree on the type of a column's values (numbers in one, text in another), the values are cast to strings and a message is logged. As in slicing, a merged categorical with more than 50,000 categories is written as a numeric or string column instead. Category order is not preserved beyond first appearance, and the categories' "ordered" flag is kept only if every shard has identical ordered categories. Colour lists in `uns` (such as `leiden_colors`) come from the first shard and are not updated to match merged categories.
 
@@ -303,6 +313,9 @@ filter_h5ad("atlas.h5ad", "atlas_qc.h5ad", obs_column="qc_pass")
 # Filter using a boolean column from an auxiliary CSV
 filter_h5ad("atlas.h5ad", "atlas_filtered.h5ad", obs_column="keep", csv_file="flags.csv")
 
+# Gzip-compressed output; gzip input and output are (de)compressed on 8 threads (default: one per CPU)
+filter_h5ad("atlas.h5ad", "atlas_qc.h5ad", obs_column="qc_pass", compression="gzip", n_jobs=8)
+
 # --- Merging ---
 
 # Merge shards back into one file (identical-var fast path used automatically)
@@ -313,6 +326,9 @@ merge_out_of_core(["shard_a.h5ad", "shard_b.h5ad"], "merged.h5ad", join="outer")
 
 # Merge shards with different gene sets — inner join (intersection only)
 merge_out_of_core(["shard_a.h5ad", "shard_b.h5ad"], "merged.h5ad", join="inner")
+
+# Gzip-compressed output; gzip shards are read and the output compressed on 8 threads
+merge_out_of_core(shards, "merged.h5ad", compression="gzip", n_jobs=8)
 ```
 
 ## How it works
@@ -331,22 +347,30 @@ merge_out_of_core(["shard_a.h5ad", "shard_b.h5ad"], "merged.h5ad", join="inner")
 2. If `--csv-file` is provided, reads the CSV and merges it into `adata.obs` in memory (the backing file is never written to). All new columns are coerced to categorical.
 3. Validates that the target column is categorical. Validates that any `--always-include` values exist in the category list.
 4. Sanitises category names to safe filename fragments (`re.sub(r'[^\w.-]', '_', name)`); raises an error if two names collide after sanitisation.
-5. For each non-always-include category: collects cell indices via `numpy.where`, appends always-include indices, sorts for sequential I/O, then writes. Empty categories are skipped with a warning.
+5. For each non-always-include category: collects cell indices via `numpy.where`, appends always-include indices, sorts for sequential I/O, then writes the shard with the same bounded-memory writer as filtering (below). Empty categories are skipped with a warning.
 
 ### Filtering
 1. Opens the input file in backed/lazy mode.
 2. Optionally merges an auxiliary CSV into `adata.obs` (same merge logic as categorical slicing).
 3. Reads the filter column and coerces it to boolean leniently (bool → direct; numeric → non-zero; string → `'true'`/`'false'`/`'1'`/`'0'`).
-4. Collects the indices of cells where the column is `True` and writes them to a new file.
+4. Collects the indices of cells where the column is `True` and writes them to a new file without ever holding the selected matrices in memory:
+   - `obs`, `var`, `obsm` and `uns` are written first, by anndata.
+   - For each sparse matrix, the output `indptr` is computed from the input `indptr` alone, and the output `data` / `indices` datasets are created at their final size. `indices` are written as 32-bit integers whenever the number of genes allows.
+   - The matrices are then copied in blocks of about 256 MB of input: each block is a few contiguous row ranges (runs of kept cells, joined across short gaps), read with one slice each, reduced to the kept cells and appended to the output. Memory therefore stays around a gigabyte however many cells are kept.
+   - Gzip-compressed `.h5ad` input is read in parallel: the location of each chunk in the file is looked up once, then the chunks are read and decompressed with zlib on `--jobs` threads instead of one after another inside h5py. This applies to arrays chunked by rows with gzip as their only filter (which is how anndata writes sparse matrices with `compression="gzip"`); other inputs (zarr, `lzf`, uncompressed) are read through h5py or zarr as usual.
+   - With `--compression gzip`, output chunks are compressed with zlib on the same threads and written as ready-made gzip chunks, which produces an ordinary gzip-compressed file; the next block is read in the background meanwhile.
+   - The file is written as `<output_file>.partial` and renamed when complete, so an interrupted run never leaves a file that looks finished.
 
 ### Merging
 1. Reads `obs`, `var`, and `uns` from **all** shards to build a skeleton output file; the `obs` tables are combined column by column, taking the union of the categories of categorical columns.
 2. Computes the merged `var` index: union (outer join) or intersection (inner join) of gene sets across all shards. If every shard shares the identical `var`, remapping is skipped entirely (fast path).
 3. Scans shards to calculate total non-zero sizes for pre-allocation (for an inner join, entries for excluded genes are filtered during the scan).
-4. Streams `X`, layers, and `obsm` data shard-by-shard directly into the pre-allocated output arrays, remapping column indices on the fly where needed.
+4. Streams `X`, layers, and `obsm` data shard-by-shard directly into the pre-allocated output arrays, remapping column indices on the fly where needed. Memory holds about one shard at a time.
+   - Gzip-compressed `.h5ad` shards are read in parallel, decompressing their chunks on `--jobs` threads (as in filtering, above).
+   - With `--compression gzip`, the output's `data` / `indices` chunks are compressed on the same threads and written as ready-made gzip chunks; `obs`, `var`, `indptr` and `obsm` are compressed by h5py. A shard without `X` contributes empty rows.
 5. Layers absent from any shard are dropped so every cell has consistent layer coverage.
 
-> **Note:** CSC (column-compressed) sparse matrices are not supported for out-of-core row-slicing. Convert to CSR before sharding; `--shuffle` rejects CSC input with an error.
+> **Note:** CSC (column-compressed) sparse matrices are not supported for out-of-core row-slicing. Convert to CSR before sharding; `--shuffle`, `filter` and `--obs-column` sharding reject CSC input with an error before writing anything.
 
 ## Benchmarks
 

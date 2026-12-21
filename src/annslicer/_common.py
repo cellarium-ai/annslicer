@@ -1,7 +1,8 @@
 """
 Shared helpers for annslicer: lazy store opening, shard writing, and CSV obs merging.
 
-Used by ``slice.py``, ``filter.py`` and ``_shuffle.py`` to avoid code duplication.
+Used by ``slice.py``, ``filter.py``, ``_contiguous.py``, ``_shuffle.py`` and ``_stream.py``
+to avoid code duplication.
 """
 
 from __future__ import annotations
@@ -167,42 +168,6 @@ def _write_h5ad_shard(
         layers=layers,
         uns=uns.copy(),
     ).write_h5ad(out_filename, compression=compression, convert_strings_to_categoricals=False)
-
-
-def _write_shard_from_indices(
-    data: LazyData,
-    indices: np.ndarray,
-    out_filename: str,
-    compression: str | None = None,
-) -> None:
-    """
-    Write a subset of a :class:`LazyData` (identified by integer row indices) to a new
-    .h5ad file.
-
-    Indices are sorted before reading so that disk access is sequential (efficient
-    for both HDF5 and zarr backends).  The output preserves the source order — cells
-    appear in the same relative order as they do in the input file.
-
-    Parameters
-    ----------
-    data:
-        An opened store (see :func:`_open_lazy`).
-    indices:
-        Integer row indices to include.  Need not be sorted; they will be sorted
-        internally before reading and the output will be in ascending index order.
-    out_filename:
-        Destination .h5ad path.
-    compression:
-        HDF5 compression filter (e.g. ``"gzip"``).  ``None`` writes uncompressed.
-    """
-    sorted_idx = np.sort(indices)
-
-    X = None if data.X is None else _read_rows(data.X, sorted_idx)
-    layers = {k: _read_rows(v, sorted_idx) for k, v in data.layers.items()}
-    obsm = {k: _take_rows(v, sorted_idx) for k, v in data.obsm.items()}
-    _write_h5ad_shard(
-        X, layers, data.obs.iloc[sorted_idx], data.var, obsm, data.uns, out_filename, compression
-    )
 
 
 def _merge_csv_into_obs(
