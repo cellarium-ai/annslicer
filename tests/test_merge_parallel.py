@@ -35,6 +35,17 @@ def _gzip_shards(src: str, tmp_path: Path, shard_size: int = 40) -> list[str]:
     return [f"{prefix}_shard_{i}.h5ad" for i in range(n)]
 
 
+def _compressions(elem) -> set:
+    """The compression filters of *elem*, if it is a dataset, or of every dataset under it."""
+    if isinstance(elem, h5py.Dataset):
+        return {elem.compression}
+    found: set = set()
+    elem.visititems(
+        lambda _, obj: found.add(obj.compression) if isinstance(obj, h5py.Dataset) else None
+    )
+    return found
+
+
 def _parallel_reads(caplog) -> int:
     return sum(r.name == "annslicer._gzip_read" for r in caplog.records)
 
@@ -68,7 +79,10 @@ def test_sparse_round_trip(synthetic_sparse_h5ad, tmp_path, caplog, compression,
             assert f[name].compression == compression, name
         if compression == "gzip":
             assert f["X/data"].compression_opts == 4
-            assert f["obs/_index"].compression == "gzip"
+            # obs (written by anndata) is compressed too.  Depending on the anndata / pandas
+            # versions, its index is one string dataset or a group of datasets (a
+            # "nullable-string-array": values + mask), so check every dataset under it.
+            assert _compressions(f["obs/_index"]) == {"gzip"}
 
 
 @pytest.mark.parametrize("n_jobs", [1, 3])
