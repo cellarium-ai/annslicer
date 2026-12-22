@@ -1,6 +1,6 @@
 """
-Tests for annslicer._stream: the bounded-memory row-subset writer behind ``filter`` and
-``slice --obs-column``.
+Tests for annslicer._rowcopy: the bounded-memory row-copy engine, through the row-subset
+writer behind ``filter`` and ``slice --obs-column``.  (Merge has its own tests.)
 
 Outputs are compared value for value with anndata's own in-memory subsetting.
 """
@@ -19,10 +19,10 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-from annslicer import _appender, _stream
+from annslicer import _appender, _rowcopy
 from annslicer._appender import _Appender
 from annslicer._common import _open_lazy
-from annslicer._stream import _plan_blocks, write_rows_streaming
+from annslicer._rowcopy import _plan_blocks, write_rows_streaming
 from annslicer.filter import filter_h5ad
 
 N_CELLS = 150
@@ -134,7 +134,7 @@ def test_tiny_blocks_and_chunks(
     Tiny blocks, gaps and output chunks exercise span splitting, gap merging, chunk carry-over
     between blocks and the padded last chunk.
     """
-    monkeypatch.setattr(_stream, "_GAP_BYTES", gap_bytes)
+    monkeypatch.setattr(_rowcopy, "_GAP_BYTES", gap_bytes)
     monkeypatch.setattr(_appender, "_CHUNK_BYTES", 64)  # 16 values of float32 / int32 per chunk
     src = request.getfixturevalue(fixture)
     for selection in ("contiguous", "every_third", "random", "empty_rows"):
@@ -258,7 +258,7 @@ def test_plan_blocks_properties(seed, monkeypatch):
     cum = np.r_[0, np.cumsum(row_cost)]
     rows = np.flatnonzero(rng.random(n) < rng.random())
     budget = int(rng.integers(1, 2000))
-    monkeypatch.setattr(_stream, "_GAP_BYTES", int(rng.integers(0, 200)))
+    monkeypatch.setattr(_rowcopy, "_GAP_BYTES", int(rng.integers(0, 200)))
 
     blocks = _plan_blocks(rows, cum, budget)
     spans = [span for block in blocks for span in block]
@@ -281,9 +281,9 @@ def test_plan_blocks_properties(seed, monkeypatch):
 def test_plan_blocks_merges_small_gaps(monkeypatch):
     cum = np.arange(11) * 10  # 10 rows of 10 bytes
     rows = np.array([0, 1, 3, 4, 9])
-    monkeypatch.setattr(_stream, "_GAP_BYTES", 10)
+    monkeypatch.setattr(_rowcopy, "_GAP_BYTES", 10)
     assert _plan_blocks(rows, cum, 10_000) == [[(0, 5), (9, 10)]]
-    monkeypatch.setattr(_stream, "_GAP_BYTES", 0)
+    monkeypatch.setattr(_rowcopy, "_GAP_BYTES", 0)
     assert _plan_blocks(rows, cum, 10_000) == [[(0, 2), (3, 5), (9, 10)]]
     assert _plan_blocks(rows, cum, 20) == [[(0, 2)], [(3, 5)], [(9, 10)]]
 
@@ -313,7 +313,7 @@ def test_failure_leaves_no_output(synthetic_h5ad, tmp_path, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(_stream, "_copy_dense", boom)
+    monkeypatch.setattr(_rowcopy, "copy_dense_rows", boom)
     with pytest.raises(RuntimeError, match="boom"):
         _write(synthetic_h5ad, str(out), SELECTIONS["random"])
     assert out.read_bytes() == b"previous output"
@@ -427,7 +427,7 @@ def test_gzip_input_matches_anndata(request, tmp_path, caplog, fixture, selectio
 def test_gzip_input_tiny_blocks(
     gzip_small_chunks_h5ad, tmp_path, monkeypatch, block_bytes, gap_bytes
 ):
-    monkeypatch.setattr(_stream, "_GAP_BYTES", gap_bytes)
+    monkeypatch.setattr(_rowcopy, "_GAP_BYTES", gap_bytes)
     monkeypatch.setattr(_appender, "_CHUNK_BYTES", 64)
     for selection in ("contiguous", "every_third", "random", "empty_rows"):
         out = str(tmp_path / f"{selection}.h5ad")

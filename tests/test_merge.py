@@ -14,7 +14,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-from annslicer.merge import _validate_merge_indptr, _write_remapped_sparse, merge_out_of_core
+from annslicer._rowcopy import CsrOut
+from annslicer.merge import _validate_merge_indptr, merge_out_of_core
 from annslicer.slice import shard_h5ad
 
 N_CELLS = 150
@@ -696,63 +697,6 @@ def test_cli_glob_no_match_exits(tmp_path: Path) -> None:
 _INT32_MAX = np.iinfo(np.int32).max  # 2_147_483_647
 
 
-# --- Lightweight mocks used by test_write_remapped_sparse_no_indptr_overflow ---
-
-
-class _WriteCaptureSink:
-    """Captures the last-written value; supports any subscript key without allocating storage."""
-
-    def __init__(self) -> None:
-        self.last_written: np.ndarray | None = None
-
-    def __setitem__(self, key: object, value: object) -> None:
-        self.last_written = np.asarray(value, dtype=np.int64).copy()
-
-
-class _NoOpAppender:
-    """Stands in for an _Appender: accepts appended arrays and discards them."""
-
-    def append(self, arr: np.ndarray) -> None:
-        pass
-
-
-class _MockOutSparseGroup:
-    """Mimics the nested dict-like access pattern of a CSR group in the output store."""
-
-    def __init__(self) -> None:
-        self.indptr = _WriteCaptureSink()
-
-    def __getitem__(self, key: str) -> object:
-        return getattr(self, key)
-
-
-class _ArrayDataset:
-    """Read-only dataset backed by a numpy array (mimics h5py Dataset slice access)."""
-
-    def __init__(self, arr: np.ndarray) -> None:
-        self._arr = arr
-
-    def __getitem__(self, key: object) -> np.ndarray:
-        return self._arr[key]  # type: ignore[index]
-
-    def __len__(self) -> int:
-        return len(self._arr)
-
-
-class _MockInSparseGroup:
-    """Mimics the nested access for the input-store side: in_store[path]["data"][:] etc."""
-
-    def __init__(self, data: np.ndarray, indices: np.ndarray, indptr: np.ndarray) -> None:
-        self._d = {
-            "data": _ArrayDataset(data),
-            "indices": _ArrayDataset(indices),
-            "indptr": _ArrayDataset(indptr),
-        }
-
-    def __getitem__(self, key: str) -> _ArrayDataset:
-        return self._d[key]
-
-
 # --- Tests ---
 
 
@@ -776,50 +720,25 @@ def test_indptr_int32_overflow_arithmetic() -> None:
     assert shifted_int64[-1] == current_nnz + 6
 
 
-def test_write_remapped_sparse_no_indptr_overflow() -> None:
+def test_csr_out_indptr_does_not_overflow(tmp_path: Path) -> None:
     """
-    Regression test: _write_remapped_sparse must not write negative indptr
-    values when current_nnz is near the int32 maximum.
-
-    Uses a mock in-store whose indptr is explicitly int32 (simulating an h5ad
-    file written by older anndata) and a current_nnz chosen so that the last
-    shifted value would overflow int32 without the astype(int64) fix.
+    Regression test: the merged indptr must not wrap negative once the running entry count
+    passes the int32 maximum, even when a block's row counts are int32 (as an int32 indptr
+    written by older anndata yields).
     """
-    # 2-row shard, 3 nnz per row → local indptr = [0, 3, 6]
-    data = np.ones(6, dtype=np.float32)
-    indices = np.array([0, 1, 2, 0, 1, 2], dtype=np.int32)
-    indptr_int32 = np.array([0, 3, 6], dtype=np.int32)  # old anndata on-disk dtype
-
-    in_store: dict = {"X": _MockInSparseGroup(data, indices, indptr_int32)}
-    out_grp = _MockOutSparseGroup()
-    out_store: dict = {"X": out_grp}
-
-    # current_nnz + 6 = 2_147_483_651, which overflows int32 → negative without the fix
-    current_nnz = _INT32_MAX - 2
-
-    new_nnz = _write_remapped_sparse(
-        out_store,
-        in_store,
-        "X",
-        remap=np.arange(3, dtype=np.int32),
-        is_identity=True,
-        join="outer",
-        current_nnz=current_nnz,
-        current_cell=0,
-        num_cells=2,
-        data_out=_NoOpAppender(),
-        indices_out=_NoOpAppender(),
-    )
-
-    written = out_grp.indptr.last_written
-    assert written is not None
-    assert np.all(written >= 0), f"indptr overflow: wrote negative values {written}"
-    # indptr[:-1] is written: rows 0 and 1 → [current_nnz + 0, current_nnz + 3]
-    np.testing.assert_array_equal(
-        written,
-        np.array([current_nnz, current_nnz + 3], dtype=np.int64),
-    )
-    assert new_nnz == current_nnz + 6
+    start = _INT32_MAX - 2  # adding 6 entries passes the int32 maximum
+    with h5py.File(tmp_path / "x.h5", "w") as f:
+        out = CsrOut.create(f, "X", (2, 3), 6, np.float32, None, None)
+        out.nnz = start  # as if earlier shards had written this many entries
+        out.append(
+            np.ones(6, dtype=np.float32),
+            np.array([0, 1, 2, 0, 1, 2], dtype=np.int32),
+            np.array([3, 3], dtype=np.int32),
+        )
+        written = f["X/indptr"][1:]
+    assert written.dtype == np.int64
+    np.testing.assert_array_equal(written, [start + 3, start + 6])
+    assert out.nnz == start + 6
 
 
 def test_merge_validate_passes_on_valid_output(mismatched_pair: tuple, tmp_path: Path) -> None:

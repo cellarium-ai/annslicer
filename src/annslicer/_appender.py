@@ -1,7 +1,8 @@
 """
 Filling a dataset by appending rows in order, with gzip chunks compressed on a thread pool.
 
-Used by the streaming row-subset writer (``filter``, ``slice --obs-column``) and by ``merge``.
+Used by the row-copy engine (:mod:`annslicer._rowcopy`) behind ``filter``,
+``slice --obs-column`` and ``merge``.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from typing import Any
 
 import h5py
 import numpy as np
+
+from annslicer._store import _store_create_array
 
 _CHUNK_BYTES = 2**20  # target uncompressed bytes per output chunk
 _GZIP_LEVEL = 4  # h5py's default gzip level
@@ -33,7 +36,9 @@ class _Appender:
         self.pool = pool
         # Cached: h5py property lookups take h5py's global lock, which another thread may hold.
         self.n_rows = int(ds.shape[0])
+        self.tail: tuple[int, ...] = tuple(int(n) for n in ds.shape[1:])
         self.dtype = np.dtype(ds.dtype)
+        self.row_bytes = math.prod(self.tail) * self.dtype.itemsize
         self.chunk_rows = int(ds.chunks[0]) if pool is not None else 0
         self.pos = 0  # rows written to the dataset so far
         self.carry: np.ndarray | None = None  # rows of an unfinished chunk (pool only)
@@ -41,7 +46,7 @@ class _Appender:
     @classmethod
     def create(
         cls,
-        parent: h5py.Group,
+        parent: Any,
         name: str,
         shape: tuple[int, ...],
         dtype: Any,
@@ -49,13 +54,19 @@ class _Appender:
         pool: Executor | None,
     ) -> _Appender:
         """
-        Create ``parent[name]``, chunked along its first axis into chunks of about
-        ``_CHUNK_BYTES``, and return an appender for it.  *pool* is used only for gzip.
+        Create ``parent[name]`` in an h5py or zarr group, chunked along its first axis into
+        chunks of about ``_CHUNK_BYTES``, and return an appender for it.
+
+        *compression* is an HDF5 filter and applies to h5py only (zarr uses its default
+        codec).  *pool* is used only for gzip.
         """
+        row_bytes = math.prod(shape[1:]) * np.dtype(dtype).itemsize
+        chunk_rows = max(1, min(shape[0], _CHUNK_BYTES // max(row_bytes, 1)))
+        if not isinstance(parent, h5py.Group):  # zarr
+            chunks = tuple(max(1, n) for n in (chunk_rows, *shape[1:]))
+            return cls(_store_create_array(parent, name, shape=shape, chunks=chunks, dtype=dtype))
         if 0 in shape:  # HDF5 rejects zero-sized chunks: write an empty, unfiltered dataset
             return cls(parent.create_dataset(name, shape=shape, dtype=dtype))
-        row_bytes = math.prod(shape[1:]) * np.dtype(dtype).itemsize
-        chunk_rows = min(shape[0], max(1, _CHUNK_BYTES // row_bytes))
         ds = parent.create_dataset(
             name,
             shape=shape,
@@ -88,6 +99,12 @@ class _Appender:
             self._write_chunks(arr[:n_full])
         if n_full < len(arr):
             self.carry = arr[n_full:].copy()
+
+    def append_zeros(self, n_rows: int, max_bytes: int) -> None:
+        """Append *n_rows* rows of zeros, at most *max_bytes* at a time."""
+        step = max(1, max_bytes // max(self.row_bytes, 1))
+        for lo in range(0, n_rows, step):
+            self.append(np.zeros((min(step, n_rows - lo), *self.tail), dtype=self.dtype))
 
     def _write_chunks(self, buf: np.ndarray, n_rows: int | None = None) -> None:
         """Write *buf*, a whole number of C-contiguous chunks, at row ``self.pos``."""

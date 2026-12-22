@@ -1,7 +1,7 @@
 """
 Shared helpers for annslicer: lazy store opening, shard writing, and CSV obs merging.
 
-Used by ``slice.py``, ``filter.py``, ``_contiguous.py``, ``_shuffle.py`` and ``_stream.py``
+Used by ``slice.py``, ``filter.py``, ``_contiguous.py``, ``_shuffle.py`` and ``_rowcopy.py``
 to avoid code duplication.
 """
 

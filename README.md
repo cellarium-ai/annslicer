@@ -41,6 +41,7 @@ annslicer merge output.h5ad shard_*.h5ad
 - **Always-include cells** — append control cells (e.g. non-targeting controls) to every shard
 - **Auxiliary CSV metadata** — provide extra `obs` columns from a CSV file without modifying the source
 - **Cell filtering** — keep only cells matching a boolean obs column, out-of-core, in bounded memory however many cells are kept, with multi-threaded gzip compression (`--jobs`)
+- **Merging** — combine shards (including shards with different gene sets) in bounded memory however large each shard is, with multi-threaded gzip (`--jobs`, `--compression`)
 - Simple CLI and Python API
 
 ## Installation
@@ -229,13 +230,15 @@ annslicer merge output.h5ad "shards/atlas_shard_*.h5ad"
 
 When shards have **different gene sets**, `--join outer` (default) takes the union of all genes and fills missing entries with zeros; `--join inner` keeps only genes present in every shard. Layers absent from any shard are always dropped.
 
+Values keep their dtype; when shards differ (say `float32` in one and `float64` in another) they are promoted to a common type. Dense layers and `obsm` arrays are carried over. An `obsm` array missing from some shards is filled with zeros for their cells; `obsm` entries that are not dense arrays (such as DataFrames) are skipped with a warning.
+
 **Example — gzip-compressed output:**
 
 ```bash
 annslicer merge output.h5ad "shards/atlas_shard_*.h5ad" --compression gzip
 ```
 
-Shards' `X` and `layers` must be stored as CSR (or dense), and `X` must be stored the same way in every shard; CSC input is rejected up front with an error naming the offending shards, before any output is written. The output file must not also be one of the inputs (watch for globs like `*.h5ad` that match a previous output).
+Shards' `X` and `layers` must be stored as CSR (or dense), and `X` and each layer must be stored the same way (sparse or dense) in every shard; CSC input is rejected up front with an error naming the offending shards, before any output is written. The output file must not also be one of the inputs (watch for globs like `*.h5ad` that match a previous output).
 
 Shards do not need matching `obs` categories. A column that is categorical in any shard comes out categorical, with the **union of all shards' categories** in order of first appearance (plain strings from other shards are added as categories, and shards without the column get missing values). If the shards disagree on the type of a column's values (numbers in one, text in another), the values are cast to strings and a message is logged. As in slicing, a merged categorical with more than 50,000 categories is written as a numeric or string column instead. Category order is not preserved beyond first appearance, and the categories' "ordered" flag is kept only if every shard has identical ordered categories. Colour lists in `uns` (such as `leiden_colors`) come from the first shard and are not updated to match merged categories.
 
@@ -355,7 +358,7 @@ merge_out_of_core(shards, "merged.h5ad", compression="gzip", n_jobs=8)
 3. Reads the filter column and coerces it to boolean leniently (bool → direct; numeric → non-zero; string → `'true'`/`'false'`/`'1'`/`'0'`).
 4. Collects the indices of cells where the column is `True` and writes them to a new file without ever holding the selected matrices in memory:
    - `obs`, `var`, `obsm` and `uns` are written first, by anndata.
-   - For each sparse matrix, the output `indptr` is computed from the input `indptr` alone, and the output `data` / `indices` datasets are created at their final size. `indices` are written as 32-bit integers whenever the number of genes allows.
+   - For each sparse matrix, the output `data` / `indices` datasets are created at their final size, computed from the input `indptr` alone; `indptr` is written block by block alongside them. `indices` are written as 32-bit integers whenever the number of genes allows.
    - The matrices are then copied in blocks of about 256 MB of input: each block is a few contiguous row ranges (runs of kept cells, joined across short gaps), read with one slice each, reduced to the kept cells and appended to the output. Memory therefore stays around a gigabyte however many cells are kept.
    - Gzip-compressed `.h5ad` input is read in parallel: the location of each chunk in the file is looked up once, then the chunks are read and decompressed with zlib on `--jobs` threads instead of one after another inside h5py. This applies to arrays chunked by rows with gzip as their only filter (which is how anndata writes sparse matrices with `compression="gzip"`); other inputs (zarr, `lzf`, uncompressed) are read through h5py or zarr as usual.
    - With `--compression gzip`, output chunks are compressed with zlib on the same threads and written as ready-made gzip chunks, which produces an ordinary gzip-compressed file; the next block is read in the background meanwhile.
@@ -364,10 +367,10 @@ merge_out_of_core(shards, "merged.h5ad", compression="gzip", n_jobs=8)
 ### Merging
 1. Reads `obs`, `var`, and `uns` from **all** shards to build a skeleton output file; the `obs` tables are combined column by column, taking the union of the categories of categorical columns.
 2. Computes the merged `var` index: union (outer join) or intersection (inner join) of gene sets across all shards. If every shard shares the identical `var`, remapping is skipped entirely (fast path).
-3. Scans shards to calculate total non-zero sizes for pre-allocation (for an inner join, entries for excluded genes are filtered during the scan).
-4. Streams `X`, layers, and `obsm` data shard-by-shard directly into the pre-allocated output arrays, remapping column indices on the fly where needed. Memory holds about one shard at a time.
-   - Gzip-compressed `.h5ad` shards are read in parallel, decompressing their chunks on `--jobs` threads (as in filtering, above).
-   - With `--compression gzip`, the output's `data` / `indices` chunks are compressed on the same threads and written as ready-made gzip chunks; `obs`, `var`, `indptr` and `obsm` are compressed by h5py. A shard without `X` contributes empty rows.
+3. Sizes the output from each shard's metadata, without reading matrix data. Only an inner join that drops genes needs a scan: the `indices` of shards that lose genes are read a block at a time to count the entries that survive.
+4. Copies `X`, layers and `obsm` shard by shard into the pre-allocated output arrays, with the same block-by-block engine as filtering (above): each block of about 256 MB is read, its columns are remapped onto the merged gene order where needed (re-sorting each row's entries, and dropping genes outside an inner join), and it is appended to the output. Memory therefore stays around a gigabyte plus the merged `obs`, however large the shards are.
+   - Gzip-compressed `.h5ad` shards are read in parallel, decompressing their chunks on `--jobs` threads, and the next block is read in the background (as in filtering).
+   - With `--compression gzip`, the output chunks are compressed on the same threads and written as ready-made gzip chunks; `obs` and `var` are compressed by h5py. A shard without `X` contributes empty rows (zeros for a dense `X`).
 5. Layers absent from any shard are dropped so every cell has consistent layer coverage.
 
 > **Note:** CSC (column-compressed) sparse matrices are not supported for out-of-core row-slicing. Convert to CSR before sharding; `--shuffle`, `filter` and `--obs-column` sharding reject CSC input with an error before writing anything.
