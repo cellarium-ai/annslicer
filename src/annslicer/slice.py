@@ -21,8 +21,8 @@ from annslicer._common import (
 )
 from annslicer._contiguous import contiguous_shards
 from annslicer._parallel import _fmt_duration
+from annslicer._rowcopy import write_rows_streaming
 from annslicer._shuffle import shuffled_shards
-from annslicer._stream import write_rows_streaming
 
 logger = logging.getLogger(__name__)
 

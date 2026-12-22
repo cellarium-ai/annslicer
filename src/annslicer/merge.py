@@ -1,32 +1,39 @@
 """
 Core logic for annslicer: out-of-core merging of sharded .h5ad / .zarr files.
+
+Every element merged along the cell axis (X, layers, obsm) is copied shard by shard through
+the row-copy engine (:mod:`annslicer._rowcopy`), one block of rows at a time, so memory is
+bounded by the block size, not by the size of a shard.
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
 import logging
 import os
-from concurrent.futures import Executor, ThreadPoolExecutor
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 
-from annslicer._appender import _Appender
 from annslicer._common import _DROPPED_MESSAGE, _dropped_groups, read_elem
 from annslicer._gzip_read import range_reader
 from annslicer._obs import merge_obs
-from annslicer._resources import _resolve_threads
-from annslicer._store import (
-    _is_sparse_group,
-    _require_zarr,
-    _sparse_encoding,
-    _store_create_array,
-    open_store,
+from annslicer._rowcopy import (
+    CsrOut,
+    CsrSource,
+    DenseTransform,
+    SparseTransform,
+    Workers,
+    copy_dense_rows,
+    copy_sparse_rows,
+    create_dense,
+    require_csr,
+    workers,
 )
+from annslicer._store import _is_sparse_group, _require_zarr, open_store
 
 logger = logging.getLogger(__name__)
 
@@ -81,43 +88,6 @@ def _check_output_not_an_input(input_files: list[str], output_file: str) -> None
                 f"a glob such as '*.h5ad' matches the output of an earlier run; choose "
                 f"an output path that no input matches, or remove the stale output."
             )
-
-
-def _require_csr_matrices(
-    encodings: dict[str, dict[str, str | None]], active_layers: set[str]
-) -> None:
-    """Raise if any matrix that will be merged is stored as CSC (or another non-CSR format).
-
-    The merge streams ``indices`` / ``indptr`` as row-compressed data, so CSC
-    input would be silently misread (its ``indices`` are cell numbers, not genes).
-
-    Parameters
-    ----------
-    encodings:
-        ``{shard_path: {matrix_path: encoding-type or None}}`` for every sparse
-        matrix found in the shard (``"X"`` and ``"layers/<name>"``).
-    active_layers:
-        Layers that will actually be merged; sparse layers outside this set are
-        dropped, so their format is irrelevant.
-    """
-    wanted = {"X", *(f"layers/{name}" for name in active_layers)}
-    bad = [
-        f"'{shard}' ({path}: {enc})"
-        for shard, per_matrix in encodings.items()
-        for path, enc in per_matrix.items()
-        # enc is None only for legacy files with no encoding-type attribute; those are
-        # not classified, so they keep the previous (unchecked) behaviour.
-        if path in wanted and enc is not None and enc != "csr_matrix"
-    ]
-    if bad:
-        shown = ", ".join(bad[:5])
-        more = f", … (+{len(bad) - 5} more)" if len(bad) > 5 else ""
-        raise ValueError(
-            f"merge requires sparse matrices stored as CSR (csr_matrix) or dense, but "
-            f"{len(bad)} matrix(es) are not CSR: {shown}{more}. Convert those shards to "
-            f"CSR first (e.g. load with anndata and call `adata.X = adata.X.tocsr()`, "
-            f"then write them again). No output file was written."
-        )
 
 
 def _compute_merged_var(
@@ -202,96 +172,192 @@ def _compute_merged_var(
     return merged_var, col_remaps, False
 
 
-def _read_all(ds: Any, pool: Executor | None) -> np.ndarray:
-    """Read the whole of a dataset, decompressing gzip chunks on *pool* when possible."""
-    with range_reader(ds, pool) as read:
-        return read(0, len(ds))
+# ---------------------------------------------------------------------------
+# What to merge
+# ---------------------------------------------------------------------------
 
 
-def _write_remapped_sparse(
-    out_store: object,
-    in_store: object,
-    path: str,
-    remap: np.ndarray,
-    is_identity: bool,
-    join: str,
-    current_nnz: int,
-    current_cell: int,
-    num_cells: int,
-    data_out: _Appender,
-    indices_out: _Appender,
-    pool: Executor | None = None,
-) -> int:
-    """Stream one shard's sparse CSR data with optional column remapping.
+class _Found(NamedTuple):
+    """One shard's copy of an element, described from its metadata (no data read)."""
 
-    ``data`` and ``indices`` are appended to *data_out* / *indices_out*; ``indptr`` is written
-    to ``out_store[path]`` at *current_cell*.  Returns the updated ``current_nnz`` pointer.
+    sparse: bool
+    encoding: str | None  # encoding-type of a sparse group
+    dtype: np.dtype
+    shape: tuple[int, ...]  # dense arrays only
+    nnz: int  # sparse groups only
+
+
+@dataclass
+class _Element:
+    """An element merged along the cell axis: X, a layer or an obsm array."""
+
+    path: str
+    sparse: bool
+    dtype: np.dtype  # common to every shard
+    tail: tuple[int, ...]  # dense only: the output shape after the cell axis
+    by_gene: bool  # columns are genes, translated onto the merged var (X and layers)
+    present: list[bool]  # per shard; a shard without it contributes empty rows
+    nnz: int = 0  # sparse only: entries in the output
+
+
+def _row_paths(store: Any) -> list[str]:
+    """Paths of the elements of *store* indexed by cell: X, layers and obsm."""
+    paths = ["X"] if "X" in store else []
+    for group in ("layers", "obsm"):
+        if group in store:
+            paths += [f"{group}/{key}" for key in store[group].keys()]
+    # Newer anndata stores an absent element (e.g. X=None) as a scalar "null" array.
+    return [p for p in paths if store[p].attrs.get("encoding-type") != "null"]
+
+
+def _describe(store: Any, path: str) -> _Found | None:
+    """Describe ``store[path]``; None if it is neither a sparse matrix nor an array."""
+    elem = store[path]
+    if _is_sparse_group(store, path):
+        indptr = elem["indptr"]
+        nnz = int(indptr[-1]) - int(indptr[0])
+        return _Found(True, elem.attrs.get("encoding-type"), np.dtype(elem["data"].dtype), (), nnz)
+    if hasattr(elem, "keys") or len(elem.shape) == 0:  # a DataFrame, awkward array, scalar...
+        return None
+    return _Found(False, None, np.dtype(elem.dtype), tuple(int(n) for n in elem.shape), 0)
+
+
+def _plan_elements(
+    input_files: list[str], found: list[dict[str, _Found]], num_genes: int
+) -> list[_Element]:
     """
-    old_data = _read_all(in_store[path]["data"], pool)  # type: ignore[index]
-    old_indices = _read_all(in_store[path]["indices"], pool)  # type: ignore[index]
-    # Cast to int64 immediately: on-disk indptr is int32 in h5ad files written by older
-    # versions of anndata.  Adding a large current_nnz offset in int32 arithmetic silently
-    # overflows once total nnz exceeds ~2.1 B, producing negative indptr values and a
-    # structurally corrupt output CSR matrix.  Casting unconditionally is safe: it is a
-    # no-op for files that already store int64, and protective for int32 files.
-    old_indptr = in_store[path]["indptr"][:].astype(np.int64)  # type: ignore[index]
+    Decide what is merged and check that the shards agree, before anything is written.
 
-    if is_identity:
-        shard_nnz = len(old_data)
-        data_out.append(old_data)
-        indices_out.append(old_indices)
-        shifted_indptr = old_indptr + current_nnz
-        out_store[path]["indptr"][current_cell : current_cell + num_cells] = shifted_indptr[:-1]  # type: ignore[index]
-        return current_nnz + shard_nnz
+    X is merged if any shard has it (shards without it contribute empty rows); a layer only if
+    every shard has it; an obsm array if any shard has it (zeros for the others).  Values keep
+    their dtype, promoted to a common one when shards differ.  ``nnz`` is left for the caller.
+    """
+    layer_sets = [{p for p in fd if p.startswith("layers/")} for fd in found]
+    layers = set.intersection(*layer_sets) if layer_sets else set()
+    obsm = set().union(*({p for p in fd if p.startswith("obsm/")} for fd in found))
+    paths = (["X"] if any("X" in fd for fd in found) else []) + sorted(layers) + sorted(obsm)
 
-    new_indices = remap[old_indices]
+    require_csr(
+        (
+            (f"'{f}' {path}", fd[path].encoding)
+            for path in paths
+            for f, fd in zip(input_files, found, strict=True)
+            if path in fd and fd[path].sparse
+        ),
+        "merge",
+    )
 
-    # The merged var index is sorted while each shard's var is in its own
-    # arbitrary order, so `remap` is usually non-monotonic.  That permutes the
-    # column numbering and breaks the CSR sorted-indices invariant, which
-    # anndata and scipy consumers assume.  Re-sort each row when it can happen.
-    remap_is_increasing = _is_increasing(remap[remap >= 0])
-
-    if join == "outer":
-        # All entries are kept; only column positions change.
-        shard_nnz = len(old_data)
-        if not remap_is_increasing:
-            new_indices, old_data = _sort_indices_within_rows(
-                new_indices, old_data, np.diff(old_indptr)
+    elements = []
+    for path in paths:
+        have = [(f, fd[path]) for f, fd in zip(input_files, found, strict=True) if path in fd]
+        sparse = have[0][1].sparse
+        mixed = next((f for f, d in have if d.sparse != sparse), None)
+        if mixed is not None:
+            raise ValueError(
+                f"{path} is sparse in some shards and dense in others (e.g. '{mixed}'); "
+                f"merge needs the same format in every shard."
             )
-        data_out.append(old_data)
-        indices_out.append(new_indices)
-        shifted_indptr = old_indptr + current_nnz
-        out_store[path]["indptr"][current_cell : current_cell + num_cells] = shifted_indptr[:-1]  # type: ignore[index]
-        return current_nnz + shard_nnz
+        by_gene = not path.startswith("obsm/")
+        if sparse:
+            tail: tuple[int, ...] = ()
+        elif by_gene:
+            tail = (num_genes,)
+        else:
+            tails = {d.shape[1:] for _, d in have}
+            if len(tails) > 1:
+                raise ValueError(
+                    f"{path} has a different shape after the cell axis in different shards "
+                    f"({', '.join(str(t) for t in sorted(tails))}); merge needs the same in "
+                    f"every shard."
+                )
+            tail = tails.pop()
+        elements.append(
+            _Element(
+                path,
+                sparse,
+                np.result_type(*(d.dtype for _, d in have)),
+                tail,
+                by_gene,
+                [path in fd for fd in found],
+            )
+        )
+    return elements
 
-    # Inner join: drop entries for genes absent from the intersection.
-    mask = new_indices >= 0
-    surviving_data = old_data[mask]
-    surviving_indices = new_indices[mask]
 
-    # Recompute indptr: count survivors per row then cumsum.
-    row_nnz = np.diff(old_indptr)  # shape: (num_cells,)
-    if len(old_data) > 0:
-        row_idx = np.repeat(np.arange(num_cells, dtype=np.int32), row_nnz)
-        new_row_nnz = np.bincount(row_idx[mask], minlength=num_cells)
-    else:
-        new_row_nnz = np.zeros(num_cells, dtype=np.int64)
+# ---------------------------------------------------------------------------
+# Translating a shard's genes onto the merged var, one block of rows at a time
+# ---------------------------------------------------------------------------
 
-    new_local_indptr = np.concatenate([[0], np.cumsum(new_row_nnz)])
-    shard_surviving = int(mask.sum())
 
-    if not remap_is_increasing:
-        surviving_indices, surviving_data = _sort_indices_within_rows(
-            surviving_indices, surviving_data, new_row_nnz
+def _remap_sparse(remap: np.ndarray) -> SparseTransform:
+    """
+    Translate a block's column numbers through *remap*, dropping entries in columns mapped to
+    -1 (genes outside an inner join), and re-sort rows whose columns the mapping reorders.
+    """
+    drops = bool((remap < 0).any())
+    # The merged var index is sorted while each shard's var is in its own arbitrary order, so
+    # `remap` is usually non-monotonic.  That permutes the column numbering and breaks the CSR
+    # sorted-indices invariant, which anndata and scipy consumers assume.
+    reorders = not _is_increasing(remap[remap >= 0])
+
+    def transform(
+        data: np.ndarray, indices: np.ndarray, row_nnz: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        indices = remap[indices]
+        if drops:
+            keep = indices >= 0
+            if not keep.all():
+                rows = np.repeat(np.arange(len(row_nnz)), row_nnz)
+                row_nnz = np.bincount(rows[keep], minlength=len(row_nnz))
+                data, indices = data[keep], indices[keep]
+        if reorders:
+            indices, data = _sort_indices_within_rows(indices, data, row_nnz)
+        return data, indices, row_nnz
+
+    return transform
+
+
+def _remap_dense(remap: np.ndarray, num_genes: int) -> DenseTransform:
+    """Place a block's columns in the merged gene order: genes the shard lacks (outer join)
+    are zero, and genes outside an inner join (mapped to -1) are dropped."""
+    valid = remap >= 0
+    dest = remap[valid]
+
+    def transform(block: np.ndarray) -> np.ndarray:
+        full = np.zeros((len(block), num_genes), dtype=block.dtype)
+        full[:, dest] = block[:, valid]
+        return full
+
+    return transform
+
+
+def _count_kept_entries(group: Any, keep_col: np.ndarray, w: Workers) -> int:
+    """Entries of the CSR *group* in the columns *keep_col* marks, reading ``indices`` a block
+    at a time."""
+    indptr, indices = group["indptr"], group["indices"]
+    lo, hi = int(indptr[0]), int(indptr[-1])
+    step = max(1, w.block_bytes // indices.dtype.itemsize)
+    with range_reader(indices, w.pool) as read:
+        return sum(
+            int(np.count_nonzero(keep_col[read(a, min(a + step, hi))]))
+            for a in range(lo, hi, step)
         )
 
-    data_out.append(surviving_data)
-    indices_out.append(surviving_indices)
-    out_store[path]["indptr"][current_cell : current_cell + num_cells] = (  # type: ignore[index]
-        new_local_indptr[:-1] + current_nnz
-    )
-    return current_nnz + shard_surviving
+
+def _parent(store: Any, path: str) -> tuple[Any, str]:
+    """The group holding *path* (created if need be, as an anndata dict), and its name in it."""
+    head, _, name = path.rpartition("/")
+    if not head:
+        return store, name
+    group = store.require_group(head)
+    group.attrs["encoding-type"] = "dict"
+    group.attrs["encoding-version"] = "0.1.0"
+    return group, name
+
+
+def _close(store: Any) -> None:
+    if hasattr(store, "close"):
+        store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +371,7 @@ def _validate_merge_indptr(out_store: object, expected_nnz_map: dict[str, int]) 
     Checks two conditions for each sparse group path:
 
     1. No negative values — a negative entry is the signature of an int32
-       overflow during the indptr-shift arithmetic in :func:`_write_remapped_sparse`.
+       overflow in the indptr offsets (see :func:`annslicer._rowcopy._row_ends`).
     2. The final value equals the expected total nnz — guards against
        off-by-one errors or a truncated write.
 
@@ -359,8 +425,9 @@ def merge_out_of_core(
     Merge multiple sharded .h5ad or .zarr files into a single large file
     using minimal RAM.
 
-    Uses low-level HDF5/Zarr I/O to stream matrix data directly between files
-    without loading full matrices into memory.
+    X, layers and obsm are copied a block of rows at a time, so memory use depends on the
+    block size, not on the size of the shards.  Values keep their dtype; when shards differ,
+    they are promoted to a common one.
 
     Parameters
     ----------
@@ -395,10 +462,8 @@ def merge_out_of_core(
             f"compression={compression!r} applies to .h5ad output only; .zarr output is "
             f"compressed with zarr's default codec."
         )
-    n_jobs = _resolve_threads(n_jobs)
-    with contextlib.ExitStack() as stack:
-        pool = stack.enter_context(ThreadPoolExecutor(n_jobs)) if n_jobs > 1 else None
-        _merge(input_files, output_file, join, validate, compression, pool)
+    with workers(n_jobs) as w:
+        _merge(input_files, output_file, join, validate, compression, w)
 
 
 def _merge(
@@ -407,12 +472,9 @@ def _merge(
     join: str,
     validate: bool,
     compression: str | None,
-    pool: Executor | None,
+    w: Workers,
 ) -> None:
-    """
-    Body of :func:`merge_out_of_core`.  *pool* (if any) decompresses gzip shards and, for
-    gzip output, compresses the output chunks.
-    """
+    """Body of :func:`merge_out_of_core`, with its threads *w*."""
     is_zarr = output_file.endswith(".zarr")
     format_name = "Zarr" if is_zarr else "H5AD"
 
@@ -424,67 +486,57 @@ def _merge(
     _check_output_not_an_input(input_files, output_file)
 
     # -----------------------------------------------------------------------
-    # Phase 1: gather metadata (obs, var, uns) with minimal memory
+    # Phase 1: read the metadata (obs, var, uns) and describe each shard's elements
     # -----------------------------------------------------------------------
     logger.info("Phase 1: Building the metadata skeleton (%s format)...", format_name)
 
     var_frames: list[pd.DataFrame] = []
     obs_list: list[pd.DataFrame] = []
-    layer_keys_per_shard: list[set[str]] = []
-    sparse_encodings: dict[str, dict[str, str | None]] = {}
-    total_cells: int = 0
+    found: list[dict[str, _Found]] = []
+    skipped: set[str] = set()
     dropped: dict[str, list[str]] = {}
 
     for f in input_files:
         store = open_store(f, "r")
         try:
-            # Record each sparse matrix's storage format (an attribute read, no matrix data).
-            per_matrix: dict[str, str | None] = {}
-            if "X" in store and _is_sparse_group(store, "X"):
-                per_matrix["X"] = _sparse_encoding(store, "X")
-            if "layers" in store:
-                for layer_name in store["layers"].keys():
-                    lpath = f"layers/{layer_name}"
-                    if _is_sparse_group(store, lpath):
-                        per_matrix[lpath] = _sparse_encoding(store, lpath)
-            sparse_encodings[f] = per_matrix
-
             if groups := _dropped_groups(store):
                 dropped[f] = groups
             var_frames.append(read_elem(store["var"]))
-            obs_df: pd.DataFrame = read_elem(store["obs"])
-            obs_list.append(obs_df)
-            total_cells += obs_df.shape[0]
-            layer_keys_per_shard.append(
-                set(store["layers"].keys()) if "layers" in store else set()
-            )
+            obs_list.append(read_elem(store["obs"]))
+            described: dict[str, _Found] = {}
+            for path in _row_paths(store):
+                d = _describe(store, path)
+                if d is None or (d.sparse and path.startswith("obsm/")):
+                    skipped.add(path)
+                else:
+                    described[path] = d
+            found.append(described)
         finally:
-            if hasattr(store, "close"):
-                store.close()
+            _close(store)
 
     if dropped:
         first, groups = next(iter(dropped.items()))
         names = ", ".join(groups) + (f" (in {len(dropped)} shards)" if len(dropped) > 1 else "")
         logger.warning(_DROPPED_MESSAGE, first, names)
+    if skipped:
+        logger.warning(
+            "Not merging %s: merge carries over sparse (CSR) and dense matrices, and dense "
+            "obsm arrays.",
+            ", ".join(sorted(skipped)),
+        )
 
     store_first = open_store(input_files[0], "r")
     try:
         uns: dict = read_elem(store_first["uns"]) if "uns" in store_first else {}
     finally:
-        if hasattr(store_first, "close"):
-            store_first.close()
+        _close(store_first)
 
-    merged_var, col_remaps, is_identity = _compute_merged_var(var_frames, join, input_files)
+    merged_var, col_remaps, _ = _compute_merged_var(var_frames, join, input_files)
     num_genes: int = len(merged_var)
-
-    # Only merge layers present in *every* shard; absent layers would produce
-    # an inconsistent indptr and corrupt the output CSR matrix.
-    active_layers: set[str] = (
-        set.intersection(*layer_keys_per_shard) if layer_keys_per_shard else set()
-    )
+    total_cells = sum(len(obs) for obs in obs_list)
 
     # Still before the skeleton write below, so a rejected merge leaves output_file untouched.
-    _require_csr_matrices(sparse_encodings, active_layers)
+    elements = _plan_elements(input_files, found, num_genes)
 
     merged_obs = merge_obs(obs_list)
     skeleton = ad.AnnData(obs=merged_obs, var=merged_var, uns=uns)
@@ -496,278 +548,81 @@ def _merge(
         )
 
     logger.info("Skeleton saved to %s. Total cells: %d", output_file, total_cells)
+    # From here on only the shard lengths are needed: free obs, which can be large.
+    shard_cells = [len(obs) for obs in obs_list]
+    del obs_list, var_frames, merged_obs, skeleton
 
     # -----------------------------------------------------------------------
-    # Phase 2: scan shards to calculate total non-zero counts per matrix
+    # Phase 2: size the sparse outputs.  A shard whose genes all survive the join keeps all
+    # its entries; for the others (inner join), count the entries in surviving columns.
     # -----------------------------------------------------------------------
-    logger.info("Phase 2: Scanning shards to calculate matrix sizes...")
-
-    matrix_nnz: dict[str, int] = {}
-    layer_nnz: dict[str, int] = {}
-    obsm_shapes: dict[str, int] = {}
-    x_is_sparse: bool | None = None  # determined from first shard that has X
-    x_dtype: np.dtype = np.dtype(np.float32)
-
-    for i, f in enumerate(input_files):
-        store = open_store(f, "r")
-        try:
-            if "X" in store:
-                if x_is_sparse is None:
-                    x_is_sparse = _is_sparse_group(store, "X")
-                    if not x_is_sparse:
-                        x_dtype = store["X"].dtype  # type: ignore[union-attr]
-                elif _is_sparse_group(store, "X") != x_is_sparse:
-                    raise ValueError(
-                        f"X is sparse in some shards and dense in others (e.g. '{f}'); "
-                        f"merge needs the same format in every shard."
-                    )
-                if x_is_sparse:
-                    if join == "inner" and not is_identity:
-                        old_idx = _read_all(store["X"]["indices"], pool)
-                        shard_nnz = int((col_remaps[i][old_idx] >= 0).sum())
-                    else:
-                        shard_nnz = int(store["X"]["data"].shape[0])
-                    matrix_nnz["X"] = matrix_nnz.get("X", 0) + shard_nnz
-
-            for layer in active_layers:
-                lpath = f"layers/{layer}"
-                if (
-                    "layers" in store
-                    and layer in store["layers"]
-                    and _is_sparse_group(store, lpath)
-                ):
-                    if join == "inner" and not is_identity:
-                        old_idx = _read_all(store[lpath]["indices"], pool)
-                        lnnz = int((col_remaps[i][old_idx] >= 0).sum())
-                    else:
-                        lnnz = int(store[lpath]["data"].shape[0])
-                    layer_nnz[layer] = layer_nnz.get(layer, 0) + lnnz
-
-            if "obsm" in store:
-                for key in store["obsm"].keys():
-                    if key not in obsm_shapes:
-                        obsm_shapes[key] = store["obsm"][key].shape[1]
-        finally:
-            if hasattr(store, "close"):
-                store.close()
+    sparse = [el for el in elements if el.sparse]
+    dropping = [i for i, remap in enumerate(col_remaps) if (remap < 0).any()]
+    for el in sparse:
+        el.nnz = sum(
+            fd[el.path].nnz for i, fd in enumerate(found) if el.present[i] and i not in dropping
+        )
+    if sparse and dropping:
+        logger.info("Phase 2: Counting the entries kept by the inner join...")
+        for i in dropping:
+            keep_col = col_remaps[i] >= 0
+            store = open_store(input_files[i], "r")
+            try:
+                for el in sparse:
+                    if el.present[i]:
+                        el.nnz += _count_kept_entries(store[el.path], keep_col, w)
+            finally:
+                _close(store)
 
     # -----------------------------------------------------------------------
-    # Phase 3: pre-allocate arrays and stream data shard-by-shard
+    # Phase 3: allocate the outputs and copy each shard into them, a block at a time
     # -----------------------------------------------------------------------
     logger.info("Phase 3: Pre-allocating and streaming data to disk...")
 
     out_store = open_store(output_file, "a" if is_zarr else "r+")
-
-    def allocate_sparse(group_name: str, total_nnz: int) -> tuple[_Appender, _Appender]:
-        """Pre-allocate a CSR sparse group; return appenders for its data and indices."""
-        # Remove any placeholder the AnnData skeleton may have written.
-        if group_name in out_store:
-            del out_store[group_name]
-
-        grp = out_store.require_group(group_name)
-        grp.attrs["encoding-type"] = "csr_matrix"
-        grp.attrs["encoding-version"] = "0.1.0"
-        grp.attrs["shape"] = [int(total_cells), int(num_genes)]
-
-        indptr_chunk = (min(total_cells + 1, 100_000),)
-        if is_zarr:
-            chunk_size = (min(total_nnz, 1_000_000),)
-            data = _store_create_array(
-                grp, "data", shape=(total_nnz,), chunks=chunk_size, dtype=np.float32
-            )
-            indices = _store_create_array(
-                grp, "indices", shape=(total_nnz,), chunks=chunk_size, dtype=np.int32
-            )
-            _store_create_array(
-                grp, "indptr", shape=(total_cells + 1,), chunks=indptr_chunk, dtype=np.int64
-            )
-            return _Appender(data), _Appender(indices)
-        grp.create_dataset(
-            "indptr",
-            shape=(total_cells + 1,),
-            chunks=indptr_chunk,
-            dtype=np.int64,
-            compression=compression,
-        )
-        return (
-            _Appender.create(grp, "data", (total_nnz,), np.float32, compression, pool),
-            _Appender.create(grp, "indices", (total_nnz,), np.int32, compression, pool),
-        )
-
-    # Appenders for the data and indices of each sparse matrix, and for a dense X.
-    sparse_out: dict[str, tuple[_Appender, _Appender]] = {}
-    dense_out: _Appender | None = None
-    if "X" in matrix_nnz:
-        sparse_out["X"] = allocate_sparse("X", matrix_nnz["X"])
-    elif x_is_sparse is False:
-        # Dense X: allocate a plain 2-D dataset and append each shard's rows.
-        if "X" in out_store:
-            del out_store["X"]
-        if is_zarr:
-            dense_out = _Appender(
-                _store_create_array(
-                    out_store,
-                    "X",
-                    shape=(total_cells, num_genes),
-                    chunks=(min(total_cells, 1_000), num_genes),
-                    dtype=x_dtype,
-                )
+    outs: dict[str, CsrOut | Any] = {}
+    for el in elements:
+        parent, name = _parent(out_store, el.path)
+        if el.sparse:
+            outs[el.path] = CsrOut.create(
+                parent, name, (total_cells, num_genes), el.nnz, el.dtype, compression, w.pool
             )
         else:
-            dense_out = _Appender.create(
-                out_store,
-                "X",
-                (total_cells, num_genes),
-                x_dtype,
-                compression,
-                pool,
+            outs[el.path] = create_dense(
+                parent, name, (total_cells, *el.tail), el.dtype, compression, w.pool
             )
-        dense_out.ds.attrs["encoding-type"] = "array"
-        dense_out.ds.attrs["encoding-version"] = "0.2.0"
 
-    if layer_nnz:
-        layers_grp = out_store.require_group("layers")
-        if is_zarr:
-            layers_grp.attrs["encoding-type"] = "dict"
-            layers_grp.attrs["encoding-version"] = "0.1.0"
-        for layer, nnz in layer_nnz.items():
-            sparse_out[f"layers/{layer}"] = allocate_sparse(f"layers/{layer}", nnz)
-
-    if obsm_shapes:
-        grp_obsm = out_store.require_group("obsm")
-        if is_zarr:
-            grp_obsm.attrs["encoding-type"] = "dict"
-            grp_obsm.attrs["encoding-version"] = "0.1.0"
-        for key, dim in obsm_shapes.items():
-            if key in grp_obsm:
-                del grp_obsm[key]
-            obsm_chunks = (min(total_cells, 10_000), dim)
-            if is_zarr:
-                _store_create_array(
-                    grp_obsm, key, shape=(total_cells, dim), chunks=obsm_chunks, dtype=np.float32
-                )
-            else:
-                grp_obsm.create_dataset(
-                    key,
-                    shape=(total_cells, dim),
-                    chunks=obsm_chunks,
-                    dtype=np.float32,
-                    compression=compression,
-                )
-
-    # Streaming loop
-    current_cell: int = 0
-    current_nnz_X: int = 0
-    current_nnz_layers: dict[str, int] = {k: 0 for k in layer_nnz}
-
-    for i, (f, obs_df) in enumerate(zip(input_files, obs_list, strict=True)):
-        num_cells_in_shard = obs_df.shape[0]
+    identity = np.arange(num_genes)
+    for i, (f, n_cells) in enumerate(zip(input_files, shard_cells, strict=True)):
         remap = col_remaps[i]
-        logger.info(
-            "Merging shard %d/%d: %s (%d cells)",
-            i + 1,
-            len(input_files),
-            f,
-            num_cells_in_shard,
-        )
+        same_genes = np.array_equal(remap, identity)
+        sparse_tf = None if same_genes else _remap_sparse(remap)
+        dense_tf = None if same_genes else _remap_dense(remap, num_genes)
+        logger.info("Merging shard %d/%d: %s (%d cells)", i + 1, len(input_files), f, n_cells)
 
         in_store = open_store(f, "r")
         try:
-            # Stream X (Phase 2 checked that every shard with an X has the same format).
-            if "X" in sparse_out:
-                if "X" in in_store:
-                    current_nnz_X = _write_remapped_sparse(
-                        out_store,
-                        in_store,
-                        "X",
-                        remap,
-                        is_identity,
-                        join,
-                        current_nnz_X,
-                        current_cell,
-                        num_cells_in_shard,
-                        *sparse_out["X"],
-                        pool,
-                    )
-                else:  # a shard without X contributes empty rows
-                    out_store["X"]["indptr"][current_cell : current_cell + num_cells_in_shard] = (
-                        current_nnz_X
-                    )
-            elif dense_out is not None:
-                if "X" in in_store:
-                    shard_X = _read_all(in_store["X"], pool)
-                    if not is_identity:
-                        # Place the shard's genes in the merged gene order; genes it lacks
-                        # (outer join) stay zero, and genes outside an inner join are dropped.
-                        valid = remap >= 0
-                        full = np.zeros((num_cells_in_shard, num_genes), dtype=dense_out.dtype)
-                        full[:, remap[valid]] = shard_X[:, valid]
-                        shard_X = full
-                    dense_out.append(shard_X)
+            for el in elements:
+                dest = outs[el.path]
+                if not el.present[i]:
+                    dest.append_zeros(n_cells, w.block_bytes)
+                elif el.sparse:
+                    src = CsrSource.open(in_store[el.path])
+                    copy_sparse_rows(src, dest, w, transform=sparse_tf, label=el.path)
                 else:
-                    dense_out.append(
-                        np.zeros((num_cells_in_shard, num_genes), dtype=dense_out.dtype)
-                    )
-
-            # Stream layers
-            for layer in layer_nnz:
-                lpath = f"layers/{layer}"
-                if (
-                    "layers" in in_store
-                    and layer in in_store["layers"]
-                    and _is_sparse_group(in_store, lpath)
-                ):
-                    current_nnz_layers[layer] = _write_remapped_sparse(
-                        out_store,
-                        in_store,
-                        lpath,
-                        remap,
-                        is_identity,
-                        join,
-                        current_nnz_layers[layer],
-                        current_cell,
-                        num_cells_in_shard,
-                        *sparse_out[lpath],
-                        pool,
-                    )
-
-            # Stream obsm
-            if "obsm" in in_store:
-                for key in obsm_shapes:
-                    if key in in_store["obsm"]:
-                        out_store["obsm"][key][
-                            current_cell : current_cell + num_cells_in_shard, :
-                        ] = in_store["obsm"][key][:]
-
+                    tf = dense_tf if el.by_gene else None
+                    copy_dense_rows(in_store[el.path], dest, w, transform=tf, label=el.path)
         finally:
-            if hasattr(in_store, "close"):
-                in_store.close()
+            _close(in_store)
 
-        current_cell += num_cells_in_shard
-
-    # Write carried rows and check that every matrix received exactly its expected length.
-    for data_out, indices_out in sparse_out.values():
-        data_out.close()
-        indices_out.close()
-    if dense_out is not None:
-        dense_out.close()
-
-    # Cap off indptr arrays at total_cells position (sparse matrices only)
-    if "X" in matrix_nnz:
-        out_store["X"]["indptr"][total_cells] = current_nnz_X
-    for layer, final_nnz in current_nnz_layers.items():
-        out_store[f"layers/{layer}"]["indptr"][total_cells] = final_nnz
+    # Write carried rows and check that every array received exactly its expected length.
+    for dest in outs.values():
+        dest.close()
 
     if validate:
-        _nnz_map: dict[str, int] = {}
-        if "X" in matrix_nnz:
-            _nnz_map["X"] = current_nnz_X
-        for layer, final_nnz in current_nnz_layers.items():
-            _nnz_map[f"layers/{layer}"] = final_nnz
-        _validate_merge_indptr(out_store, _nnz_map)
+        _validate_merge_indptr(out_store, {el.path: el.nnz for el in sparse})
 
-    if hasattr(out_store, "close"):
-        out_store.close()
+    _close(out_store)
 
     # For zarr output, update consolidated metadata (.zmetadata) so that
     # all newly-created groups and arrays are visible to zarr v2 readers

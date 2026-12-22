@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from annslicer._common import LazyData, _merge_csv_into_obs, _open_lazy
-from annslicer._stream import write_rows_streaming
+from annslicer._rowcopy import write_rows_streaming
 
 logger = logging.getLogger(__name__)
 
